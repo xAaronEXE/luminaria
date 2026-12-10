@@ -14,6 +14,7 @@ class Prompt(unittest.TestCase):
     def system(self, **config):
         with patch.dict(CONFIG, config), patch('backend.memory_file.prompt', lambda store: ''):
             engine = Engine.__new__(Engine); engine.store = None
+            engine.inference = type('Inference', (), {'get': staticmethod(lambda: {})})()
             return engine.system()
 
     def test_without_command_tools_it_is_never_told_to_run_or_install(self):
