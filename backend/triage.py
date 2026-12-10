@@ -6,7 +6,7 @@ import re
 _GREETING = re.compile(r'(?:hi|hello|hey|good (?:morning|afternoon|evening)|thanks|thank you)[.! ]*', re.I)
 _PLAN = re.compile(r'^(?:please )?(?:plan (?:how|a |the |this |my )|(?:make|draft|write|create) (?:me )?a plan\b)', re.I)
 _RESEARCH = re.compile(r'^(?:please )?(?:research\b|look up\b|search (?:the web|online)\b|find (?:sources|references)\b)', re.I)
-_REVIEW = re.compile(r'^(?:please )?(?:wipe\b|factory reset\b|(?:uninstall|deploy|publish)\b|send (?:an? |the )?(?:email|message)\b)', re.I)
+_REVIEW = re.compile(r'^(?:please )?(?:wipe\b|factory reset\b|send (?:an? |the )?(?:email|message)\b)', re.I)
 _EXECUTE = re.compile(r'\b(?:then|and)\s+(?:apply|build|create|delete|deploy|edit|implement|install|publish|run|send|write)\b', re.I)
 _CHANGE = re.compile(r'^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:fix|patch|implement|apply|edit|modify|delete|rename|move|copy|install|run|execute|deploy|publish)\s+\S|^(?:please\s+)?(?:create|write|save|build)\s+[^\n]*(?:\b(?:file|folder|installer|release|project)\b|\.[a-z0-9]{1,8}\b)', re.I)
 _INSPECT = re.compile(r'^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:inspect|read|open|list|search|scan|look through|look at)\s+(?:[^\n]*\b(?:file|files|folder|directory|workspace|repository)\b|[^\s]+\.[a-z0-9]{1,8}\b)', re.I)

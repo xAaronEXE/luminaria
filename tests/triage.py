@@ -8,7 +8,8 @@ class Triage(unittest.TestCase):
         self.assertEqual(classify('Hello!'), 'answer')
         self.assertEqual(classify('Look up the latest Python release'), 'research')
         self.assertEqual(classify('Make a plan for a CSV converter'), 'plan')
-        self.assertEqual(classify('Publish the new build'), 'plan')
+        self.assertEqual(classify('Publish the new build'), 'do')
+        self.assertEqual(classify('Wipe the old drive'), 'plan')
         self.assertEqual(classify('Fix the parser'), 'do')
 
     def test_short_spoken_definitions_can_use_the_voice_model(self):

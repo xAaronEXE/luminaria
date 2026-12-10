@@ -27,7 +27,8 @@ class HandsFree(unittest.TestCase):
  def test_nudge_is_bounded_and_respects_denials(self):
   eng=e.Engine.__new__(e.Engine)
   self.assertTrue(eng.should_nudge({'announced':True}))
-  self.assertFalse(eng.should_nudge({'announced':True,'nudges':2}))
+  self.assertTrue(eng.should_nudge({'announced':True,'nudges':2}))
+  self.assertFalse(eng.should_nudge({'announced':True,'nudges':3}))
   self.assertFalse(eng.should_nudge({'announced':True,'denied':True}))
   self.assertFalse(eng.should_nudge({'announced':True,'plan_only':True}))
   config.CONFIG['access_mode']='review'

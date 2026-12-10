@@ -1,4 +1,5 @@
 """The model is only told to do what its tools can do, and long replies or tool calls are never silently lost."""
+import json
 import os
 import tempfile
 import unittest
@@ -87,6 +88,91 @@ class WriteInParts(unittest.IsolatedAsyncioTestCase):
             await tools.dispatch('write_file', {'path': 'big.py', 'content': 'part1\n'}, {'id': 'r'})
             await tools.dispatch('write_file', {'path': 'big.py', 'content': 'part2\n', 'append': True}, {'id': 'r'})
             self.assertEqual((Path(folder) / 'big.py').read_text(encoding='utf-8'), 'part1\npart2\n')
+
+
+class EditHelp(unittest.IsolatedAsyncioTestCase):
+    def test_a_near_miss_shows_the_closest_lines(self):
+        from backend.tools import edit_position
+        text = 'def a():\n    return 1\n\ndef b():\n    return 2\n'
+        with self.assertRaises(ValueError) as e:
+            edit_position(text, 'def b():\n  return 2')
+        self.assertIn('4: def b():', str(e.exception))
+        self.assertIn('5:     return 2', str(e.exception))
+
+    def test_repeated_text_names_the_lines_and_occurrence_picks_one(self):
+        from backend.tools import edit_position
+        text = 'x = 1\ny = 2\nx = 1\n'
+        with self.assertRaises(ValueError) as e:
+            edit_position(text, 'x = 1')
+        self.assertIn('2 times (lines 1, 3)', str(e.exception))
+        self.assertEqual(edit_position(text, 'x = 1', 2), text.rindex('x = 1'))
+
+    async def test_read_file_by_lines(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(CONFIG, {'workspace': folder}):
+            (Path(folder) / 'a.py').write_bytes(''.join(f'line {n}\n' for n in range(1, 21)).encode())
+            result = await Toolbox(None, {}).dispatch('read_file', {'path': 'a.py', 'start_line': 5, 'end_line': 6}, {'id': 'r'})
+            self.assertEqual(result['text'], 'line 5\nline 6\n')
+            self.assertEqual((result['start_line'], result['end_line'], result['total_lines']), (5, 6, 20))
+
+    def test_history_read_is_always_offered(self):
+        from backend.tools import EXTRA_TOOLS
+        self.assertNotIn('history_read', EXTRA_TOOLS)
+
+
+class TextCalls(unittest.TestCase):
+    def test_qwen_coder_xml_call(self):
+        from backend.engine import text_tool_calls
+        text = 'Writing it now.\n<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n<parameter=content>\n{"x": 1}\n</parameter>\n</function>\n</tool_call>'
+        calls, rest = text_tool_calls(text, {'write_file'})
+        self.assertEqual(rest, 'Writing it now.')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']), {'path': 'a.json', 'content': '{"x": 1}'})
+
+    def test_mistral_call(self):
+        from backend.engine import text_tool_calls
+        calls, rest = text_tool_calls('[TOOL_CALLS]read_file[ARGS]{"path": "a.py", "start_line": 3}', {'read_file'})
+        self.assertEqual(rest, '')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']), {'path': 'a.py', 'start_line': 3})
+
+    def test_unoffered_tools_are_ignored(self):
+        from backend.engine import text_tool_calls
+        self.assertEqual(text_tool_calls('<function=run_command><parameter=command>ls</parameter></function>', {'read_file'})[0], [])
+
+
+class Narration(unittest.TestCase):
+    def test_a_promise_at_the_start_is_caught(self):
+        self.assertTrue(Engine.announces("I'll start by reading the config files.\n\nHere's my approach: first the loader, then the tests. That should cover it."))
+        self.assertTrue(Engine.announces("Here's my plan:\n1. Read main.py\n2. Add the flag\n3. Run the tests"))
+        self.assertFalse(Engine.announces('Done. The flag is added and the tests pass.'))
+        self.assertFalse(Engine.announces("Here's my plan:\n1. Read main.py\n\nWould you like me to go ahead?"))
+
+    def test_deploy_and_publish_run_as_tasks(self):
+        from backend.triage import classify
+        self.assertEqual(classify('Deploy the site to Cloudflare'), 'do')
+        self.assertEqual(classify('publish the package to npm'), 'do')
+        self.assertEqual(classify('wipe the drive'), 'plan')
+
+
+class Limits(unittest.TestCase):
+    def test_enough_rounds_for_a_real_codebase(self):
+        from backend.checkpoint import ROUND_LIMIT
+        self.assertGreaterEqual(ROUND_LIMIT, 64)
+
+    def test_no_repetition_penalty_on_tool_turns(self):
+        import asyncio, httpx
+        from tests.work_events import Harness, stream
+        h = Harness([stream([{'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]}])])
+        sent = []
+        async def handler(request):
+            sent.append(json.loads(request.content)); return h.responses.pop(0)
+        async def go():
+            h.engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            tools = [{'type': 'function', 'function': {'name': 'read_file', 'description': '', 'parameters': {'type': 'object', 'properties': {}}}}]
+            await h.engine.completion([{'role': 'user', 'content': 'hi'}], tools)
+        try:
+            asyncio.run(go())
+            self.assertNotIn('repeat_penalty', sent[0]); self.assertNotIn('dry_multiplier', sent[0])
+        finally:
+            h.close()
 
 
 class OutputLimit(unittest.TestCase):

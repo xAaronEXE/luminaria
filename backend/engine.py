@@ -68,11 +68,38 @@ def _json_object(raw):
     try: return isinstance(json.loads(raw or '{}'),dict)
     except ValueError: return False
 
+XML_CALL=re.compile(r'<function=([\w.-]+)>(.*?)</function>',re.S)
+XML_PARAM=re.compile(r'<parameter=([\w.-]+)>(.*?)</parameter>',re.S)
+
 def text_tool_calls(text,names):
     """Some local models write a tool call as text instead of making it. Turn those into real calls.
     Accepts {"name":..,"arguments":{..}} on its own, inside a ```json block, or inside <tool_call> tags.
     Only names of tools offered this turn are accepted. Returns (calls, remaining_text)."""
     calls=[]; spans=[]
+    def add(name,args,start,end):
+        calls.append({'id':'call_'+uid(),'type':'function','function':{'name':name,'arguments':json.dumps(args,ensure_ascii=False)}})
+        spans.append((start,end))
+    # Qwen3-Coder style: <function=name><parameter=key>value</parameter></function>
+    for m in XML_CALL.finditer(text):
+        if m.group(1) not in names: continue
+        args={}
+        for p in XML_PARAM.finditer(m.group(2)):
+            value=re.sub(r'^\n|\n$','',p.group(2))
+            # Only plain literals are converted; text such as file content stays a string even if it looks like JSON.
+            if value.strip() in ('true','false','null') or re.fullmatch(r'-?\d+(?:\.\d+)?',value.strip()): value=json.loads(value.strip())
+            args[p.group(1)]=value
+        add(m.group(1),args,m.start(),m.end())
+    # Mistral style: [TOOL_CALLS]name[ARGS]{...}
+    for m in re.finditer(r'\[TOOL_CALLS\]\s*([A-Za-z_][\w.-]*)\s*\[ARGS\]',text):
+        if m.group(1) not in names: continue
+        for start,end,obj in _json_objects(text[m.end():]):
+            if start==0 or not text[m.end():m.end()+start].strip():
+                if isinstance(obj,dict): add(m.group(1),obj,m.start(),m.end()+end)
+            break
+    if calls:
+        rest=text
+        for start,end in sorted(spans,reverse=True): rest=rest[:start]+rest[end:]
+        return calls,re.sub(r'</?tool_call>|\[TOOL_CALLS\]','',rest).strip()
     for start,end,obj in _json_objects(text):
         items=obj if isinstance(obj,list) else [obj]
         for o in items:
@@ -90,7 +117,7 @@ def text_tool_calls(text,names):
     if not calls: return [],text
     rest=text
     for start,end in reversed(spans): rest=rest[:start]+rest[end:]
-    rest=re.sub(r'</?tool_call>','',rest)
+    rest=re.sub(r'</?tool_call>|\[TOOL_CALLS\]','',rest)
     rest=re.sub(r'```[a-zA-Z]*\s*```','',rest).strip()
     return calls,rest
 
@@ -645,6 +672,10 @@ class Engine:
         if tools:
             body['tools']=tools
             if not deepseek: body['tool_choice']='auto'
+        if tools or (run and run.get('preset') in ('coding','tools')):
+            # Code and tool-call JSON repeat identifiers, paths and braces on purpose: repetition penalties push
+            # the model off the right token and break calls and exact-match edits. repeat_cut still stops loops.
+            for option in ('repeat_penalty','dry_multiplier','dry_base','dry_allowed_length'): body.pop(option,None)
         if run and run.get('execution_mode'):
             for option in ('temperature','repeat_penalty','dry_multiplier','dry_base','dry_allowed_length'):
                 body.pop(option,None)
@@ -712,7 +743,7 @@ class Engine:
         if not complete or not tools:
             calls.clear()
         for c in calls.values(): c['id']=c['id'] or 'call_'+uid()
-        if complete and not calls and tools and text and '{' in text:
+        if complete and not calls and tools and text and ('{' in text or '<function=' in text):
             found,rest=text_tool_calls(text,{d['function']['name'] for d in tools})
             if found: calls={i:c for i,c in enumerate(found)}; text=rest
         if run:
@@ -1100,17 +1131,20 @@ class Engine:
     INTENT=re.compile(r"(?:\bi(?:'ll| will|'m going to| am going to)(?: now)?|\blet me|\blet's|\blet us|\bnext,? i(?:'ll| will)|\bnow i(?:'ll| will))\s+(?:go ahead and\s+)?"
                       r"(?:(?:try to|proceed (?:by|to))\s+)?(?:create|write|run|open|search|install|download|check|read|list|look|fetch|make|build|edit|save|delete|move|copy|update|generate|start|execute|scan|find|add|apply|draft|locate|load|use|prepare)(?:ing)?\b",re.I)
     OFFER=re.compile(r"\b(?:if you(?:'d| would)? (?:like|want)|would you like|do you want|shall i|should i|let me know|feel free)\b",re.I)
+    PLAN_HEADER=re.compile(r"\s*(?:here(?:'s| is) (?:my|the) (?:plan|approach)|my plan|plan of action|steps? I(?:'ll| will) take)\b[^\n]*:",re.I)
     @classmethod
     def announces(cls,text):
         text=re.sub(r"```.*?```","",str(text or ''),flags=re.S).strip()
         if not text or text.rstrip().endswith('?'): return False
-        tail=' '.join(re.split(r'(?<=[.!])\s+',text)[-2:])
-        return any(cls.INTENT.search(s) and not cls.OFFER.search(s) for s in re.split(r'(?<=[.!])\s+',tail))
+        # The promise can open the reply ("I'll start by reading the config.\n\nHere's my approach: …") or close it.
+        sentences=[s for s in re.split(r'(?<=[.!:])\s+|\n+',text) if s.strip()]
+        if any(cls.INTENT.search(s) and not cls.OFFER.search(s) for s in sentences[:2]+sentences[-2:]): return True
+        return bool(cls.PLAN_HEADER.match(text) and not cls.OFFER.search(text))
     def should_nudge(self,run):
         if run.get('execution_mode') and not (run.get('plan_only') or run.get('plan_run')): return False
         # A reply that promises an action but calls no tool would otherwise just end there. Any approvals the
         # follow-up needs are still asked for, so this is safe in Ask me first as well as Hands-free.
-        return bool(run.get('announced') and run.get('nudges',0)<2 and not run.get('denied') and not run.get('plan_only'))
+        return bool(run.get('announced') and run.get('nudges',0)<3 and not run.get('denied') and not run.get('plan_only'))
     async def nudge_node(self,state):
         run=state['run']; run['nudges']=run.get('nudges',0)+1; run['nudge_pending']=True; run.pop('announced',None)
         return {'run':run,'calls':[],'steps':state['steps']}

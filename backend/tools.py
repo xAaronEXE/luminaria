@@ -42,9 +42,9 @@ BUILTINS=[
  schema('finish_skill','Finish a loaded skill by checking its output files exist. Optionally list the action IDs of sources you used.',{'name':S,'outputs':{'type':'array','items':S,'minItems':1,'maxItems':10},'evidence_actions':{'type':'array','items':S,'maxItems':30}},['name','outputs'],'auto','skills'),
  schema('create_file_workflow','Only when the user explicitly asks for a reviewable plan of changes to many existing files: saves a plan for review in Tools → File workflows and does not execute it. Never use this to create documents; make those with run_code. Declare the user objective, allowed workspace locations, completion criteria, and read/create/edit/trash steps. No shell, permanent deletion, or application control.',{'objective':S,'completion_criteria':S,'allowed_locations':{'type':'array','items':S,'minItems':1,'maxItems':10},'steps':{'type':'array','minItems':1,'maxItems':50,'items':{'type':'object','properties':{'action':{'type':'string','enum':['read','create','edit','trash']},'path':S,'content':S,'old_text':S,'new_text':S},'required':['action','path'],'additionalProperties':False}}},['objective','completion_criteria','allowed_locations','steps'],'approve','planning'),
  schema('list_files','List a folder. '+PATH_NOTE,{'path':S}),
- schema('read_file','Read a UTF-8 text file, with optional offset and limit in characters. '+PATH_NOTE,{'path':S,'offset':I,'limit':I},['path']),
+ schema('read_file','Read a UTF-8 text file. For code, read the part you need: start_line and end_line (from search_files results), or offset and limit in characters. '+PATH_NOTE,{'path':S,'start_line':I,'end_line':I,'offset':I,'limit':I},['path']),
  schema('write_file','Create or replace a UTF-8 text file. For a long file, write it in parts: the first part normally, then each next part with append=true. '+PATH_NOTE+' Requires user approval.',{'path':S,'content':S,'append':{'type':'boolean','description':'Add content to the end of the file instead of replacing it.'}},['path','content'],'approve'),
- schema('edit_file','Replace exactly one occurrence of old_text in a file. '+PATH_NOTE,{'path':S,'old_text':S,'new_text':S},['path','old_text','new_text'],'approve'),
+ schema('edit_file','Replace old_text in a file with new_text. old_text must be copied exactly from the file; if it appears more than once, give occurrence (1 = first). On a mismatch the error shows the closest lines. '+PATH_NOTE,{'path':S,'old_text':S,'new_text':S,'occurrence':{'type':'integer','minimum':1,'description':'Which match to replace when old_text appears more than once.'}},['path','old_text','new_text'],'approve'),
  schema('delete_file','Delete one file (never folders). '+PATH_NOTE+' Always asks.',{'path':S},['path'],'always'),
  schema('search_files','Search text files for a literal string, in the default folder or in path (a folder anywhere on this PC).',{'query':S,'path':S},['query']),
  schema('run_command','Run PowerShell. On Windows it runs offline in a temporary workspace. List required workspace files in inputs and use relative paths. Changes to these copies are discarded. Use file tools for lasting edits. timeout is in seconds, up to 600.',{'command':S,'timeout':I,'python':{'type':'boolean','description':'Make bundled Python available offline.'},'inputs':{'type':'array','items':S,'maxItems':128},'cwd':{'type':'string','description':'Folder to run in, for direct commands. Default: the default folder.'}},['command'],'always','execution'),
@@ -66,9 +66,31 @@ BUILTINS=[
 
 # Shown only after discover_tools(more), or unlocked by the step that needs them, so small local models see a short,
 # clear menu. They can still be called at any time; approvals apply as usual.
-EXTRA_TOOLS=frozenset({'delete_file','history_read','create_schedule','create_file_workflow','finish_skill','install_capability'})
+# history_read stays offered: shortened outputs and checkpoints point the model to it by name.
+EXTRA_TOOLS=frozenset({'delete_file','create_schedule','create_file_workflow','finish_skill','install_capability'})
 
 RETRIEVAL={'research':'web','web_search':'web search','web_fetch':'web','memory_search':'memory','search_files':'workspace files','read_file':'workspace file','history_read':'history'}
+
+def edit_position(text,old,occurrence=None):
+    """Where edit_file's old_text sits in text. Errors say how to fix the call: match count, or the closest lines."""
+    starts=[]; i=text.find(old)
+    while i>=0: starts.append(i); i=text.find(old,i+1)
+    line=lambda at:text.count('\n',0,at)+1
+    if len(starts)==1 and not occurrence: return starts[0]
+    if starts and occurrence:
+        if occurrence>len(starts): raise ValueError(f'old_text appears {len(starts)} times; occurrence {occurrence} does not exist.')
+        return starts[occurrence-1]
+    if starts:
+        raise ValueError(f"old_text appears {len(starts)} times (lines {', '.join(str(line(s)) for s in starts[:10])}). Add surrounding lines to make it unique, or give occurrence (1 = first).")
+    import difflib
+    rows=text.splitlines(); want=old.strip('\n').splitlines() or ['']; size=len(want); best=(0.0,0)
+    probe='\n'.join(w.strip() for w in want)
+    for n in range(max(1,len(rows)-size+1)):
+        score=difflib.SequenceMatcher(None,probe,'\n'.join(r.strip() for r in rows[n:n+size]),autojunk=False).quick_ratio()
+        if score>best[0]: best=(score,n)
+    if best[0]<0.5 or not rows: raise ValueError('old_text was not found in the file. Read the file again and copy the exact lines.')
+    n=best[1]; near='\n'.join(f'{k+1}: {rows[k]}' for k in range(n,min(len(rows),n+size)))
+    raise ValueError('old_text was not found exactly (check whitespace and indentation). Closest lines in the file:\n'+near[:2000])
 
 def host_of(url):
     from urllib.parse import urlsplit
@@ -333,8 +355,13 @@ class Toolbox:
             p=workspace_path(a['path'])
             if p.stat().st_size>8_000_000: raise ValueError('File is larger than 8 MB; use a targeted script')
             text=p.read_bytes().decode('utf-8'); offset=max(0,a.get('offset',0)); limit=min(max(a.get('limit',16000),1),32000)
+            lines=None
+            if a.get('start_line') or a.get('end_line'):
+                rows=text.splitlines(keepends=True); first=max(1,a.get('start_line') or 1); last=min(len(rows),max(first,a.get('end_line') or first+399))
+                offset=sum(len(r) for r in rows[:first-1]); limit=min(32000,max(1,sum(len(r) for r in rows[first-1:last])))
+                lines={'start_line':first,'end_line':last,'total_lines':len(rows)}
             from .sources import document
-            return {'path':a['path'],**document(text,'workspace:'+a['path'],offset,limit)}
+            return {'path':a['path'],**(lines or {}),**document(text,'workspace:'+a['path'],offset,limit)}
         if name=='write_file':
             p=workspace_path(a['path'],write=True); p.parent.mkdir(parents=True,exist_ok=True)
             content=(p.read_text('utf-8') if a.get('append') and p.is_file() else '')+a['content']
@@ -346,8 +373,10 @@ class Toolbox:
             return {'saved':str(p),'bytes':p.stat().st_size}
         if name=='edit_file':
             p=workspace_path(a['path'],write=True); text=p.read_text('utf-8')
-            if not a['old_text'] or text.count(a['old_text'])!=1: raise ValueError('old_text must match exactly once; read the file and retry')
-            return await self.call('write_file',{'path':a['path'],'content':text.replace(a['old_text'],a['new_text'],1)},run)
+            old=a['old_text']
+            if not old: raise ValueError('old_text is empty. Copy the exact lines to replace from read_file.')
+            at=edit_position(text,old,a.get('occurrence'))
+            return await self.call('write_file',{'path':a['path'],'content':text[:at]+a['new_text']+text[at+len(old):]},run)
         if name=='delete_file':
             p=workspace_path(a['path'],write=True)
             if not p.is_file(): raise ValueError('Only individual files may be deleted')
