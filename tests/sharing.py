@@ -52,8 +52,12 @@ class Sharing(unittest.TestCase):
                 def receive():
                     for _ in range(2):
                         raw,_=listener.accept()
-                        with raw, server.wrap_socket(raw,server_side=True):
-                            pass
+                        with raw:
+                            try:
+                                with server.wrap_socket(raw,server_side=True):
+                                    pass
+                            except (ssl.SSLError,OSError):
+                                pass   # the fingerprint probe may hang up mid-handshake; keep serving the real client
 
                 accepted=executor.submit(receive)
                 self.assertEqual(peer_tls.verify_peer(*address,peer_tls.fingerprint(pem)),pem)

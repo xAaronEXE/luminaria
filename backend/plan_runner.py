@@ -73,6 +73,7 @@ def clean_check(check):
             raise ValueError('Command check inputs must be a list of up to 128 workspace file paths.')
         if inputs: out['inputs'] = list(dict.fromkeys(inputs))
         if check.get('python') is True: out['python'] = True
+        if str(check.get('cwd') or '').strip(): out['cwd'] = str(check['cwd']).strip()[:500]
         if str(check.get('expect') or '').strip(): out['expect'] = str(check['expect']).strip()[:200]
         return out
     path = str(check.get('path') or '').strip()
@@ -158,15 +159,26 @@ def plan_actions(store, chat, step_ids):
     return rows
 
 
+def _folder(path):
+    from .config import workspace_path
+    try: return workspace_path(path or '.', roam=True)
+    except (OSError, ValueError): return str(path)
+
+
 def check_command_matches(check, args):
-    return (str(args.get('command') or '').strip() == check['command']
-            and bool(args.get('python')) == bool(check.get('python'))
+    if str(args.get('command') or '').strip() != check['command'].strip():
+        return False
+    from .config import isolated_commands
+    if not isolated_commands():
+        # Direct commands: the folder it ran in matters; sandbox-only options (inputs, python) do not exist there.
+        return _folder(args.get('cwd')) == _folder(check.get('cwd'))
+    return (bool(args.get('python')) == bool(check.get('python'))
             and set(args.get('inputs', [])) == set(check.get('inputs', [])))
 
 
 def check_command_instruction(check):
     command = check['command']
-    options = {key: check[key] for key in ('inputs', 'python') if key in check}
+    options = {key: check[key] for key in ('inputs', 'python', 'cwd') if key in check}
     return f'{command} (options: {json.dumps(options, ensure_ascii=False)})' if options else command
 
 

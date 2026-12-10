@@ -33,6 +33,14 @@ def schema(name,description,properties,required=(),tier='auto',group='workspace'
 S={'type':'string'}; I={'type':'integer'}
 PATH_NOTE='path: full path anywhere on this PC, or relative to the default folder.'
 WORK_CHECK={'type':'object','description':'How Luminaria proves the work succeeded. command: a command that only succeeds when the work is right (tests, running the program). file_exists / file_contains: a result file.','properties':{'type':{'type':'string','enum':['command','file_exists','file_contains']},'command':S,'python':{'type':'boolean'},'inputs':{'type':'array','items':S,'maxItems':128},'expect':{'type':'string','description':'Text the command output must contain.'},'path':S,'text':S},'required':['type'],'additionalProperties':False}
+DIRECT_CHECK={**WORK_CHECK,'properties':{**{k:v for k,v in WORK_CHECK['properties'].items() if k not in ('inputs','python')},
+              'cwd':{'type':'string','description':'Folder the command runs in (the project folder). Default: the default folder.'}}}
+def direct_checks(schema):
+    """The same schema with every work check in its direct-command form."""
+    if schema==WORK_CHECK: return DIRECT_CHECK
+    if isinstance(schema,dict): return {k:direct_checks(v) for k,v in schema.items()}
+    if isinstance(schema,list): return [direct_checks(v) for v in schema]
+    return schema
 BUILTINS=[
  schema('set_work_check','Declare the evidence needed for a direct work request before changing anything. Use an existing test command where possible, or a file content check for a requested artifact. This tool records the check; it does not run commands.',{'check':WORK_CHECK},['check']),
  schema('list_skills','List installed reusable workflow skills.',{},[],'auto','skills'),
@@ -130,6 +138,10 @@ class Toolbox:
                 props.pop('inputs',None); props.pop('python',None)
                 t['description']=re.sub(r'On Windows it runs offline.*?lasting edits\.','Runs directly on this PC with network access, in cwd (default: the default folder). Its changes are real.',t['description'])
             t['parameters']={**t['parameters'],'properties':props}
+        if not isolated:
+            # A completion check must be runnable with the run_command offered: a folder (cwd) instead of sandbox inputs.
+            for t in result:
+                if t['name'] in ('set_work_check','update_plan'): t['parameters']=direct_checks(t['parameters'])
         if full_access():
             for t in result:
                 if t['group'] in self.connectors or t['name']=='install_capability':

@@ -217,5 +217,80 @@ class CutOffCall(unittest.IsolatedAsyncioTestCase):
             h.close()
 
 
+async def run_chat(replies, prompt, **start):
+    """Run one task against scripted model replies; return (harness, chat, request bodies sent)."""
+    import httpx
+    from tests.work_events import Harness, stream
+    h = Harness([stream(r) for r in replies])
+    sent = []
+    async def handler(request):
+        sent.append(json.loads(request.content)); return h.responses.pop(0)
+    h.engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    chat = h.store.create_chat(); h.store.add(chat, {'role': 'user', 'content': prompt})
+    h.engine.start(chat, **start); await h.engine.tasks[chat]
+    return h, chat, sent
+
+
+def final(text):
+    return [{'choices': [{'delta': {'content': text}, 'finish_reason': 'stop'}]}]
+
+
+class Reaudit(unittest.IsolatedAsyncioTestCase):
+    async def test_a_malformed_tool_call_is_retried_not_fatal(self):
+        bad = [{'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'function': {
+            'name': 'list_files', 'arguments': '{"path": "."'}}]}, 'finish_reason': 'tool_calls'}]}]
+        h, chat, sent = await run_chat([bad, final('Here is what the folder holds.')], 'Tell me about this project')
+        try:
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1]['messages'][-1]['content'], NUDGES['bad_call'])
+            self.assertEqual(h.store.messages(chat)[-1]['content'], 'Here is what the folder holds.')
+            self.assertNotEqual(h.engine.runs[chat]['phase'], 'Error')
+            self.assertFalse(h.engine.runs[chat].get('checkpoint'))
+        finally:
+            h.close()
+
+    async def test_model_led_mode_is_nudged_when_it_only_narrates(self):
+        h, chat, sent = await run_chat([final("I'll now read the project files."), final('Summary of the project.')],
+                                       'Tell me about this project', execution_mode='agent')
+        try:
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1]['messages'][-1]['content'], NUDGES['announced'])
+        finally:
+            h.close()
+
+    def test_model_led_prompt_says_how_commands_run(self):
+        with patch.dict(CONFIG, {'access_mode': 'review', 'external_tools': True, 'direct_commands': True}):
+            self.assertIn('set cwd to the project folder', Engine.agent_prompt())
+        with patch.dict(CONFIG, {'access_mode': 'review', 'external_tools': False}):
+            self.assertIn('turned off', Engine.agent_prompt())
+
+    def test_direct_checks_use_a_folder_not_sandbox_inputs(self):
+        from backend.plan_runner import check_command_matches, clean_check
+        with tempfile.TemporaryDirectory() as folder, patch.dict(CONFIG, {'workspace': folder, 'external_tools': True, 'direct_commands': True, 'access_mode': 'review'}):
+            tool = next(t for t in Toolbox(None, {}).catalog() if t['name'] == 'set_work_check')
+            props = tool['parameters']['properties']['check']['properties']
+            self.assertIn('cwd', props); self.assertNotIn('inputs', props)
+            check = clean_check({'type': 'command', 'command': 'pytest', 'cwd': folder})
+            self.assertTrue(check_command_matches(check, {'command': 'pytest', 'cwd': folder}))
+            self.assertTrue(check_command_matches(check, {'command': 'pytest'}))   # no cwd means the default folder, which is this one
+            self.assertFalse(check_command_matches(check, {'command': 'pytest', 'cwd': str(Path(folder) / 'other')}))
+
+    def test_unchecked_work_is_unverified_not_stopped(self):
+        from backend.run_state import lifecycle
+        self.assertEqual(lifecycle({'phase': 'Unverified'}), {'state': 'unverified', 'active': False, 'actions': []})
+
+    def test_graph_limit_leaves_room_for_every_round(self):
+        from backend.engine import GRAPH_LIMIT, AGENT_ROUND_LIMIT
+        from backend.checkpoint import ROUND_LIMIT
+        self.assertGreaterEqual(GRAPH_LIMIT, 2 * max(ROUND_LIMIT, AGENT_ROUND_LIMIT) + 10)
+
+    def test_agent_flag_only_when_the_build_knows_it(self):
+        from backend import runtime
+        class Done: stdout = '  --jinja   use the template\n  --agent-mode x\n'; stderr = ''
+        with patch.dict(runtime._help_text, clear=True), patch('subprocess.run', return_value=Done()):
+            self.assertFalse(runtime.supports_flag('llama-server.exe', '--agent'))
+            self.assertTrue(runtime.supports_flag('llama-server.exe', '--jinja'))
+
+
 if __name__ == '__main__':
     unittest.main()

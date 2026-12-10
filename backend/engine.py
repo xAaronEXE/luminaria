@@ -37,6 +37,10 @@ PLAN_FINALIZE=('Investigation budget for this plan is used up. Do not call more 
  'if you have not already, then present it to the user.')
 
 PLAN_ROUND_LIMIT=4
+AGENT_ROUND_LIMIT=64
+# Each round is a model step and a tools step, plus room for nudges and a preloaded skill, so the friendly round-limit
+# checkpoint is always reached before LangGraph's own recursion error.
+GRAPH_LIMIT=2*max(ROUND_LIMIT,AGENT_ROUND_LIMIT)+20
 NUDGE_TEXT=('[Automatic reminder, not from the user] You described an action but called no tool, so nothing happened. '
  'Call the tool that does it now. If something truly blocks you, say exactly what and stop. Do not repeat your earlier reply.')
 NUDGES={'announced':NUDGE_TEXT,
@@ -49,7 +53,11 @@ NUDGES={'announced':NUDGE_TEXT,
              'Write a long file in parts: write_file with the first part, then write_file with append=true for each next part, each part well under '
              '300 lines. To change an existing file, use edit_file on only the lines that change.'),
  'cut_reply':('[Automatic reminder, not from the user] Your reply was cut off at the output limit. Continue exactly where it stopped, without '
-              'repeating what you already wrote. If you were about to write a file, call write_file instead (in parts with append=true if it is long).')}
+              'repeating what you already wrote. If you were about to write a file, call write_file instead (in parts with append=true if it is long).'),
+ 'bad_call':('[Automatic reminder, not from the user] Your last tool call was not valid JSON, so it did not run. Call the tool again with '
+             'its arguments as one JSON object, escaping quotes, backslashes and newlines inside strings. For a long file, write it in parts '
+             'with write_file and append=true.')}
+AGENT_NUDGES=frozenset({'announced','code','cut_call','cut_reply','bad_call'})
 # Without command tools the model cannot run or install anything, so it is never told to.
 NUDGES_NO_RUN={'code':('[Automatic reminder, not from the user] You put code in your reply instead of saving it. Save it with write_file '
                        '(where the user asked, or the default folder), then tell the user what you made and where it is. Command tools are '
@@ -312,9 +320,23 @@ class Engine:
 
 
     @staticmethod
+    def commands_note():
+        """How run_command/run_code behave right now, so the model never assumes the wrong place, network or files."""
+        from .config import sandbox_root
+        if not external_tools_enabled():
+            return 'Running commands and code is turned off in Settings › Permissions. '
+        runtimes=f"Python: {find_runtime('python') or 'not installed'}. Node: {find_runtime('node') or 'not installed'}. "
+        if isolated_commands():
+            return ("Commands and code run offline in a throwaway folder: only files you list in inputs (from the default folder) are visible, nothing can be "
+                    "installed or downloaded, and new files they create are copied into the default folder. Projects outside the default folder cannot be run or tested; "
+                    "say that the user can turn on Run commands directly on this PC in Settings › Permissions. Use file tools for lasting edits to existing files. "
+                    "For a PowerShell command that invokes bundled Python, set python=true. "+runtimes)
+        return (f"Commands and code run directly on this PC with network access; set cwd to the project folder to build, install or run tests there. "
+                f"Use {sandbox_root()} for scratch scripts and temporary files. "+runtimes)
+
+    @staticmethod
     def environment():
         """Where Luminaria and the user's files are on this PC, so the assistant never has to guess."""
-        from .config import sandbox_root
         built_in,installed=skill_folders()
         pc=pc_places()
         folders=', '.join(f'{k} {v}' for k,v in pc['folders'].items())
@@ -325,13 +347,7 @@ class Engine:
                 f"Luminaria {CONFIG.get('version','')} is installed in {APP_HOME}. Your manual (features, settings and how to use the app): {manual_path()}. "
                 + Engine.settings_note() +
                 f"Skills: built-in in {built_in}, installed in {installed}; you can read and list them (including scripts) but not change them. "
-                f"Models: {BASE_DATA.parent/'models'}. " + Engine.model_note() +
-                ("" if not external_tools_enabled() else
-                 ("Commands and code run offline in a throwaway folder: only files you list in inputs (from the default folder) are visible, nothing can be "
-                  "installed or downloaded, and new files they create are copied into the default folder. Use file tools for lasting edits to existing files. "
-                  "For a PowerShell command that invokes bundled Python, set python=true. ")
-                 if isolated_commands() else
-                 (f"Commands and code run directly on this PC with network access; set cwd to run in a project folder. Use {sandbox_root()} for scratch scripts and temporary files. "))
+                f"Models: {BASE_DATA.parent/'models'}. " + Engine.model_note() + Engine.commands_note()
                 + f"Do not access Windows system files, credentials, or Luminaria's private data ({BASE_DATA}). "
                 f"Changes under Program Files and ProgramData always need the user's approval. Never run anything as administrator; tell the user which step needs it. ")
     def system(self,private=False):
@@ -382,14 +398,14 @@ class Engine:
         'Use list_skills and load_skill for reusable workflows, and finish_skill once their outputs exist. If nothing installed fits, call find_capability: '
         'thousands of real skills and connectors are built in, and install_capability adds one with the user\'s approval. '
         'You start with the everyday tools. Call discover_tools with category more for extra ones (delete files, schedules, the working brief, '
-        'conversation history, file workflows), and with browser, windows or all for connected apps. '
+        'file workflows); history_read is always available for saved outputs), and with browser, windows or all for connected apps. '
         'Windows USER_CONTROL means the user is using the computer; pause and explain. '
         'Use memory_search to look things up in memory and earlier conversations; use remember only for lasting facts or preferences. '
         'Describe the tools and results you actually have instead of claiming a generic lack of internet, execution, computer access or memory. ')
         place=(self.environment()
         + f"When the user asks about \"your files\" or \"this folder\" without naming one, start with the default folder (path '.'). "
-        + f"Python runtime: {find_runtime('python') or 'not installed on this PC'}. Node runtime: {find_runtime('node') or 'not installed on this PC'}. "
-        'Shell and Windows tools act with the user\'s Windows permissions under the active permission mode. ')
+        + ("" if external_tools_enabled() else f"Python runtime: {find_runtime('python') or 'not installed on this PC'}. Node runtime: {find_runtime('node') or 'not installed on this PC'}. ")
+        + 'Shell and Windows tools act with the user\'s Windows permissions under the active permission mode. ')
         memory=memory_prompt(self.store) if may_see_integrations(self.model_id()) else ''
         return rules+'\n\n'+place+('\n\n'+memory if memory else '')
 
@@ -407,7 +423,9 @@ class Engine:
             'Use relative paths for files in the default workspace. Use absolute paths when the user names another location. '
             'Read files before editing them. Use the returned text verbatim for an exact-match edit. '
             'Declare and run a completion check for concrete outputs. '
-            f"The default workspace is {CONFIG['workspace']}."
+            'Act through tool calls: a reply without one ends your turn, so never only describe what you will do. '
+            f"The default workspace is {CONFIG['workspace']}; other folders and drives on this PC can be used with full paths. "
+            + Engine.commands_note()
         )
 
     def context(self,chat,run=None,summary_override=None):
@@ -527,7 +545,7 @@ class Engine:
         from .context_shaping import shape
         keep_results=0 if run.get('trim_history') else 8
         messages[1:],run['shaping']=shape(messages[1:],keep_turns=2,keep_results=keep_results)
-        if run.get('nudge_pending') and run.get('nudge_kind') in ('announced','code','handoff','sources','research','cut_call','cut_reply'):
+        if run.get('nudge_pending') and run.get('nudge_kind') in ('announced','code','handoff','sources','research','cut_call','cut_reply','bad_call'):
             messages.append({'role':'user','content':'Recheck your last reply and complete the request using the available tools.'})
         return messages
 
@@ -737,6 +755,18 @@ class Engine:
                 complete=False
                 finish='invalid_tool_batch' if finish in (None,'stop','tool_calls','function_call') else finish
         had_calls=bool(calls)
+        bad_call=None
+        if finish=='invalid_tool_batch' and had_calls and not malformed:
+            # A call with broken arguments is the model's mistake, not a broken stream: tell it and let it try again.
+            bad=[c for c in calls.values() if not c['function']['name'] or not _json_object(c['function']['arguments'])]
+            seen=set()
+            for c in calls.values():   # a repeated call id is the server's quirk; give the copy its own id
+                if c['id'] in seen: c['id']=''
+                seen.add(c['id'])
+            if bad:
+                bad_call=', '.join(c['function']['name'] or 'unnamed tool' for c in bad)
+                calls.clear(); finish='stop'
+            complete=True
         if finish=='length':
             complete=True   # an output-limit stop is handled below: the model is asked to carry on, the run does not fail
             if not tools or not calls or not all(_json_object(c['function']['arguments']) for c in calls.values()): calls.clear()
@@ -758,6 +788,8 @@ class Engine:
                 cut='call'; text=(text or '')+'\n\n[A tool call was cut off at the output limit and was not run.]'
             else:
                 cut='reply'; text=(text or '')+'\n\n[Output limit reached.]'
+        elif bad_call and not calls:
+            cut='bad_call'; text=(text or '')+f'\n\n[A tool call ({bad_call}) had invalid arguments and was not run.]'
         msg={'role':'assistant','content':text or None}
         if calls: msg['tool_calls']=list(calls.values())
         if reasoning: msg['reasoning']=reasoning
@@ -904,9 +936,9 @@ class Engine:
             self.store.add(chat,{'role':'user','content':'[Sent while you were working — take this into account now, then carry on]\n'+text,'steer':True})
             self.work(run,'run.steered',str(time.time()),label='Message from you',status='done')
         modern=run.get('execution_mode')
-        limit=64 if modern=='agent' else ROUND_LIMIT
+        limit=AGENT_ROUND_LIMIT if modern=='agent' else ROUND_LIMIT
         exhausted=state['steps']>=limit or (modern and (
-            now()-run['started']>=1800 or run.get('generated_tokens',0)>=131072))
+            now()-run['started']-run.get('waited',0)>=1800 or run.get('generated_tokens',0)>=131072))
         if exhausted or run.get('stalled'):
             reason=('no_progress' if run.get('same_successful_calls',0)>=5 else 'repeated') if run.get('stalled') else 'limit' if state['steps']>=limit else 'budget'
             self.checkpoint(run,reason,round_limit=limit)
@@ -1003,7 +1035,7 @@ class Engine:
             run['nudge_text']='[Automatic source check] '+source_issue+' Research once more, then answer with only supported claims and cite the pages you actually read.'
         if msg.get('cut_off') and offered and not run.get('plan_only'):
             # Cut off by the output limit: have it carry on (or split the file) instead of ending the run on half a reply.
-            run['announced']=True; run['nudge_kind']='cut_call' if msg['cut_off']=='call' else 'cut_reply'; run.pop('nudge_text',None)
+            run['announced']=True; run['nudge_kind']={'call':'cut_call','reply':'cut_reply'}.get(msg['cut_off'],msg['cut_off']); run.pop('nudge_text',None)
         if not msg.get('tool_calls') and offered and not run['announced'] and not run.get('plan_only'):
             asked=last_user_text(self.store.messages(chat))
             if WANTS_WORK.search(asked) and code_lines(msg.get('content'))>=12: run['announced']=True; run['nudge_kind']='code'
@@ -1046,7 +1078,7 @@ class Engine:
             except (OSError,ValueError):
                 return False
 
-        generated=False
+        generated=False; unchecked=False
         if declared and 'before_file' in receipt and any(a['status']=='done' and a['name'] in ('run_code','run_command')
                                                         for a in actions[declaration+1:]):
             try:
@@ -1078,6 +1110,7 @@ class Engine:
             outcome,detail='passed','The user confirmed the external action took effect in Activity.'
         elif effects:
             outcome,detail='not_run','No completion check was declared.'
+            unchecked=True
         elif intent=='inspect' or promised:
             outcome,detail=('passed','The journal records a successful inspection.') if observed and not promised else (
                 'not_run','The requested or announced work has no completed tool result.')
@@ -1085,7 +1118,7 @@ class Engine:
             return None
         if run.get('execution_mode')=='agent' and outcome=='not_run':
             outcome='unavailable'
-        run['verification']={'outcome':outcome,'detail':detail}
+        run['verification']={'outcome':outcome,'detail':detail,**({'unchecked':True} if unchecked else {})}
         self.work(run,'work.verification',run.get('round',0),label='Completion check',
                   status='done' if outcome=='passed' else 'error',evidence=run['verification'])
         return outcome,detail
@@ -1141,7 +1174,10 @@ class Engine:
         if any(cls.INTENT.search(s) and not cls.OFFER.search(s) for s in sentences[:2]+sentences[-2:]): return True
         return bool(cls.PLAN_HEADER.match(text) and not cls.OFFER.search(text))
     def should_nudge(self,run):
-        if run.get('execution_mode') and not (run.get('plan_only') or run.get('plan_run')): return False
+        if run.get('execution_mode')=='direct': return False
+        if run.get('execution_mode')=='agent' and not (run.get('plan_only') or run.get('plan_run')):
+            # Model-led runs trust the model's judgement, but a reply that only promises work, or a call that never ran, still gets a reminder.
+            return bool(run.get('announced') and run.get('nudge_kind') in AGENT_NUDGES and run.get('nudges',0)<2 and not run.get('denied'))
         # A reply that promises an action but calls no tool would otherwise just end there. Any approvals the
         # follow-up needs are still asked for, so this is safe in Ask me first as well as Hands-free.
         return bool(run.get('announced') and run.get('nudges',0)<3 and not run.get('denied') and not run.get('plan_only'))
@@ -1152,17 +1188,24 @@ class Engine:
     async def ask(self,action,run):
         self.approvals[action]=run['chat']
         run['phase']='Waiting for approval'; self.emit('approval',chat=run['chat'],id=action)
+        # Kept in settings, not the run: the node is replayed from its checkpoint after the decision.
+        wait=self.store.setting('approval-wait:'+action) or {'asked':now()}
+        self.store.set_setting('approval-wait:'+action,wait)
         self.store.save_run(run)
         result=interrupt({'action_id':action,'chat':run['chat'],'message':'Review the exact action before allowing it.'})
         self.approvals.pop(action,None)
+        if 'answered' not in wait:
+            wait['answered']=now(); self.store.set_setting('approval-wait:'+action,wait)
+        run['waited']=run.get('waited',0)+max(0,wait['answered']-wait['asked'])   # time spent waiting on the user is not work time
         return result.get('approved',False) if isinstance(result,dict) else bool(result)
 
     async def tool_node(self,state):
         run=state['run']
         self.runs[run['chat']]=run
-        for call in state['calls']:
+        for index,call in enumerate(state['calls']):
             import hashlib
-            name=call['function']['name']; id=hashlib.sha256((run['id']+call['id']).encode()).hexdigest()[:32]; result=None; args=None; duration=None
+            # Round and position are part of the id: some services reuse call ids (call_0) every round.
+            name=call['function']['name']; id=hashlib.sha256(f"{run['id']}:{run.get('round',0)}:{index}:{call['id']}".encode()).hexdigest()[:32]; result=None; args=None; duration=None
             private_model=run.get('private_turn_model')
             private=bool(private_model) or not may_see_files(self.model_id())
             try:
@@ -1552,18 +1595,20 @@ class Engine:
                     judge_first=False
                     if resuming:
                         if not run.pop('plan_resume_clean',False):   # the step was cut off part-way: let it finish from its checkpoint
-                            result=await self.graph.ainvoke(resume_input,{'recursion_limit':145,'configurable':{'thread_id':run['id']}})
+                            result=await self.graph.ainvoke(resume_input,{'recursion_limit':GRAPH_LIMIT,'configurable':{'thread_id':run['id']}})
                             run=self.runs[chat]
                             if result.get('__interrupt__'): paused=True; run['phase']='Waiting for approval'
                         judge_first=not paused
                     if not paused: paused=await self.run_plan(run,models,judge_first=judge_first)
                 else:
-                    result=await self.graph.ainvoke(resume_input if resuming else {'run':run,'calls':[],'steps':0},{'recursion_limit':145,'configurable':{'thread_id':run['id']}})
+                    result=await self.graph.ainvoke(resume_input if resuming else {'run':run,'calls':[],'steps':0},{'recursion_limit':GRAPH_LIMIT,'configurable':{'thread_id':run['id']}})
                     run=self.runs[chat]
                     if result.get('__interrupt__'): paused=True; run['phase']='Waiting for approval'
             if not paused:
-                if run.get('verification',{}).get('outcome','passed')!='passed' and not (run.get('denied') or run.get('checkpoint')):
-                    run['phase']='Stopped'
+                outcome=run.get('verification',{}).get('outcome','passed')
+                if outcome!='passed' and not (run.get('denied') or run.get('checkpoint')):
+                    # Work that was done but has no declared check is finished, just unverified; anything else stops the run.
+                    run['phase']='Unverified' if run['verification'].get('unchecked') else 'Stopped'
                 else:
                     run['phase']=('Stopped' if run.get('plan_blocked') else 'Complete') if run.get('plan_run') else 'Denied' if run.get('denied') else 'Checkpoint' if run.get('checkpoint') else 'Complete'
         except asyncio.CancelledError:
@@ -1641,7 +1686,7 @@ class Engine:
         if not continue_step: run['step_from']=added   # a follow-up within the same step keeps the step's earlier messages
         for key in ('denied','checkpoint','stalled','announced','nudges','trim_history','skill_preloaded','round','repeat_failures'): run.pop(key,None)
         self.store.save_run(run); self.emit('changed',chat=chat)
-        result=await self.graph.ainvoke({'run':run,'calls':[],'steps':0},{'recursion_limit':145,'configurable':{'thread_id':run['id']}})
+        result=await self.graph.ainvoke({'run':run,'calls':[],'steps':0},{'recursion_limit':GRAPH_LIMIT,'configurable':{'thread_id':run['id']}})
         return bool(result.get('__interrupt__'))
     async def recheck_offline_command(self, run, check):
         """Repeat a previously executed plan check using the offline Windows tool."""
@@ -1808,7 +1853,7 @@ class Engine:
                 if check['type']=='command':
                     recorded=(step.get('check_result') or {}).get('input_evidence')
                     outcome,detail='passed','The step check passed during execution.'
-                    if os.name=='nt' and recorded is not None:
+                    if os.name=='nt' and recorded is not None and isolated_commands():
                         outcome,detail,inputs=await self.recheck_offline_command(run,check)
                         if outcome=='passed':
                             step['check_result']={'outcome':outcome,'detail':detail,'input_evidence':inputs,'final':True}
@@ -1858,6 +1903,7 @@ class Engine:
             self.work(run,'run.failed',status='error',label='Work unverified',evidence=run['verification'])
         elif phase=='Stopped': self.work(run,'run.cancelled',status='cancelled',label='Stopped')
         elif phase=='Checkpoint': self.work(run,'run.completed',status='checkpoint',label='Paused at a checkpoint')
+        elif phase=='Unverified': self.work(run,'run.completed',status='done',label='Done, not verified',evidence=run.get('verification'))
         else: self.work(run,'run.completed',status='denied' if phase=='Denied' else 'done',label='Stopped after a denial' if phase=='Denied' else 'Complete')
     def public_run(self,chat):
         r=self.runs.get(chat)

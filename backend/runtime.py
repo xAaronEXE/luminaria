@@ -1,5 +1,5 @@
 """Own only our llama-swap process. Existing unrelated model servers are not killed."""
-import json, os, subprocess, socket
+import json, os, re, subprocess, socket
 from .config import CONFIG,DATA,ROOT
 
 def resolve_executable():
@@ -101,6 +101,20 @@ def reasoning_budget(context):
     from .config import output_budget
     return max(1024,output_budget(context)//2)
 
+_help_text={}
+def supports_flag(exe,flag):
+    """Whether this llama-server build knows a flag. An unknown flag makes llama-server exit at launch, so newer
+    options are passed only when its --help lists them. If --help cannot be read, assume it is supported."""
+    if exe not in _help_text:
+        try:
+            done=subprocess.run([str(exe),'--help'],capture_output=True,text=True,errors='replace',timeout=20,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+            _help_text[exe]=(done.stdout or '')+(done.stderr or '')
+        except (OSError,subprocess.SubprocessError):
+            _help_text[exe]=None
+    text=_help_text[exe]
+    return text is None or not text.strip() or re.search(r'(?<![\w-])'+re.escape(flag)+r'(?![\w-])',text) is not None
+
 def start_swap():
     global swap_process
     if listening(8098): return {'started':False,'message':'Model manager is already listening on 8098'}
@@ -126,7 +140,7 @@ def start_swap():
         threads,cache_ram=host_settings()
         # Batch sizes are llama.cpp's defaults (fast prompt reading); -fit sizes GPU layers around them.
         # --cache-ram keeps recent prompts' KV cache in system memory, so returning to a chat does not re-read it.
-        args=[exe,'-m',entry['model_file'],'--host','127.0.0.1','--port','8097','-c',str(entry['context']),'-np','1','-fa','on','-ctk','q8_0','-ctv','q8_0','-fit','on','-fitt','512','-b','2048','-ub','512','-t',str(threads),'--cache-ram',str(cache_ram),'--cache-reuse','256','--jinja','--agent','--api-key',CONFIG['model_api_key'],'--reasoning-format','deepseek','--reasoning-budget',str(reasoning_budget(entry['context'])),'--metrics','--alias',entry['id']]
+        args=[exe,'-m',entry['model_file'],'--host','127.0.0.1','--port','8097','-c',str(entry['context']),'-np','1','-fa','on','-ctk','q8_0','-ctv','q8_0','-fit','on','-fitt','512','-b','2048','-ub','512','-t',str(threads),'--cache-ram',str(cache_ram),'--cache-reuse','256','--jinja',*(['--agent'] if supports_flag(exe,'--agent') else []),'--api-key',CONFIG['model_api_key'],'--reasoning-format','deepseek','--reasoning-budget',str(reasoning_budget(entry['context'])),'--metrics','--alias',entry['id']]
         launch=entry.get('launch') or {}
         if launch.get('ubatch'):
             args[args.index('-ub')+1]=str(launch['ubatch']);args[args.index('-b')+1]=str(max(2048,launch['ubatch']))

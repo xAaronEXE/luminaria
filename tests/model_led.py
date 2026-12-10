@@ -63,14 +63,16 @@ class ModelLedTests(unittest.IsolatedAsyncioTestCase):
         first = tool_call(0, 'list', 'list_files', {'path': '.'})
         second = tool_call(1, 'read', 'read_file', {'path': 'a.txt'})
         second['choices'][0]['delta']['tool_calls'][0]['function']['arguments'] = '{"path":'
-        h = Harness([stream([first, second])])
+        h = Harness([stream([first, second]), answer('Done.')])
         try:
             chat = h.store.create_chat()
             h.store.add(chat, {'role': 'user', 'content': 'Look around.'})
             h.engine.start(chat, execution_mode='agent')
             await h.engine.tasks[chat]
+            # Nothing from the broken batch runs; the model is told and gets another turn instead of the run ending.
             self.assertEqual(h.store.actions(chat), [])
-            self.assertEqual(h.engine.public_run(chat)['phase'], 'Checkpoint')
+            self.assertEqual(h.responses, [])
+            self.assertIn('had invalid arguments and was not run', h.store.messages(chat)[-2]['content'])
         finally:
             h.close()
 

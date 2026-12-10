@@ -1,7 +1,7 @@
 """Read-only lifecycle contract shared by the API and desktop renderer."""
 
 MAX_CONTINUATIONS = 5
-TERMINAL_PHASES = frozenset({'Complete', 'Stopped', 'Error', 'Denied', 'Checkpoint'})
+TERMINAL_PHASES = frozenset({'Complete', 'Unverified', 'Stopped', 'Error', 'Denied', 'Checkpoint'})
 
 
 def lifecycle(run):
@@ -10,7 +10,7 @@ def lifecycle(run):
     actions = []
     if finished:
         state = {'Complete': 'completed', 'Denied': 'denied', 'Error': 'failed',
-                 'Checkpoint': 'checkpoint', 'Stopped': 'stopped'}.get(phase, 'finished')
+                 'Checkpoint': 'checkpoint', 'Stopped': 'stopped', 'Unverified': 'unverified'}.get(phase, 'finished')
         if run.get('checkpoint') and run.get('continuations', 0) < MAX_CONTINUATIONS:
             actions.append('continue')
     elif phase == 'Waiting for approval':

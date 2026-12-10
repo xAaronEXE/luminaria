@@ -252,7 +252,7 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
    self.assertFalse(target.exists())
    writes=[a for a in h.store.actions(chat) if a['name']=='write_file']
    self.assertEqual(len(writes),2);self.assertIn('already succeeded',writes[1]['result']['text'])
-   run=h.engine.runs[chat];self.assertEqual(run['phase'],'Stopped');self.assertEqual(run['verification']['outcome'],'not_run')
+   run=h.engine.runs[chat];self.assertEqual(run['phase'],'Unverified');self.assertEqual(run['verification']['outcome'],'not_run')
    self.assertEqual(run['continuations'],1);self.assertEqual(run['continuing'],first['started'])
   finally:h.close()
 
