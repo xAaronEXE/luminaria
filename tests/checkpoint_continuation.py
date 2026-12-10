@@ -20,7 +20,7 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
    self.assertEqual(run['verification']['outcome'],'not_run')
    self.assertEqual(h.store.actions(chat),[])
    self.assertEqual(h.responses,[])
-   self.assertTrue(h.store.messages(chat)[-1]['content'].startswith('Work is not verified.'))
+   self.assertIn('[Work is not verified.',h.store.messages(chat)[-1]['content'])
   finally:h.close()
 
  async def test_promised_file_search_retries_and_checks_the_tool_journal(self):

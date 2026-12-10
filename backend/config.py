@@ -151,6 +151,20 @@ def access_status():
 def external_tools_enabled():
     return full_access() or CONFIG.get('external_tools',False)
 
+def isolated_commands():
+    """On Windows, commands and code run in an offline, throwaway AppContainer unless the user
+    turned on direct commands in Settings. Direct commands run on this PC with network access."""
+    return os.name=='nt' and not CONFIG.get('direct_commands',False)
+
+def output_budget(context):
+    """Tokens reserved for one reply. A tool call carries a whole file in one reply, so a bigger
+    window gets more room: a quarter of it, between the configured value and 16k."""
+    try: configured=int(CONFIG.get('output_tokens') or 4096)
+    except (TypeError,ValueError): configured=4096
+    try: share=int(context or 0)//4
+    except (TypeError,ValueError): share=0
+    return max(configured,min(16384,share))
+
 # A missing drive, a file where the folder should be, or no permission must never stop the app from opening.
 # Fall back to the default folder for this session and say why; the saved choice is left for the user to change.
 WORKSPACE_PROBLEM=''

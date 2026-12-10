@@ -525,7 +525,7 @@ async def browse_workspace():
 @app.post('/api/settings')
 async def settings_save(request:Request):
     if any(not r.get('finished') for r in engine.runs.values()): raise ValueError('Finish or stop active tasks before changing settings')
-    b=await request.json(); allowed={'workspace','endpoint','tokenizer','model','context','output_tokens','compact_ratio','python','node','llama_executable','model_file','projector_file','external_tools','ask_reads'}
+    b=await request.json(); allowed={'workspace','endpoint','tokenizer','model','context','output_tokens','compact_ratio','python','node','llama_executable','model_file','projector_file','external_tools','ask_reads','direct_commands'}
     allowed.update({'admin_grants','drives','coder_model','planner_model','voice_model','keep_model_loaded','access_mode','orchestrator_model','compact_keep_turns','orchestration_pool','orchestration_enabled'})
     if 'orchestration_pool' in b:
         from .orchestration import normalize_pool
@@ -555,7 +555,7 @@ async def settings_save(request:Request):
         d=changes['drives']
         if d!='all' and not (isinstance(d,list) and d and all(isinstance(x,str) and re.fullmatch(r'[A-Za-z]:',x) for x in d)): raise ValueError('Choose all drives or at least one drive')
         if d!='all': changes['drives']=sorted({x.upper() for x in d})
-    for key in ('external_tools','ask_reads'):
+    for key in ('external_tools','ask_reads','direct_commands'):
         if key in changes and not isinstance(changes[key],bool): raise ValueError('Boolean setting required')
     for key in ['endpoint','tokenizer']:
         if key in changes and not re.match(r'^https?://',changes[key]): raise ValueError('HTTP(S) endpoint required')

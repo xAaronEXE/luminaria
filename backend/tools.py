@@ -1,6 +1,6 @@
 import asyncio, base64, json, os, re, subprocess
 from pathlib import Path
-from .config import CONFIG, DATA, workspace_path as _wp, full_access, external_tools_enabled, find_runtime, runtime_missing_message, runtime_path_dirs
+from .config import CONFIG, DATA, workspace_path as _wp, full_access, external_tools_enabled, isolated_commands, find_runtime, runtime_missing_message, runtime_path_dirs
 def workspace_path(path='.',write=False): return _wp(path,roam=True,write=write)
 # Import names that differ from their package names: the most common reason a script fails right after "installing" it.
 PACKAGES={'docx':'python-docx','python_docx':'python-docx','pptx':'python-pptx','cv2':'opencv-python','PIL':'Pillow','yaml':'pyyaml',
@@ -43,14 +43,14 @@ BUILTINS=[
  schema('create_file_workflow','Only when the user explicitly asks for a reviewable plan of changes to many existing files: saves a plan for review in Tools → File workflows and does not execute it. Never use this to create documents; make those with run_code. Declare the user objective, allowed workspace locations, completion criteria, and read/create/edit/trash steps. No shell, permanent deletion, or application control.',{'objective':S,'completion_criteria':S,'allowed_locations':{'type':'array','items':S,'minItems':1,'maxItems':10},'steps':{'type':'array','minItems':1,'maxItems':50,'items':{'type':'object','properties':{'action':{'type':'string','enum':['read','create','edit','trash']},'path':S,'content':S,'old_text':S,'new_text':S},'required':['action','path'],'additionalProperties':False}}},['objective','completion_criteria','allowed_locations','steps'],'approve','planning'),
  schema('list_files','List a folder. '+PATH_NOTE,{'path':S}),
  schema('read_file','Read a UTF-8 text file, with optional offset and limit in characters. '+PATH_NOTE,{'path':S,'offset':I,'limit':I},['path']),
- schema('write_file','Create or replace a UTF-8 text file. '+PATH_NOTE+' Requires user approval.',{'path':S,'content':S},['path','content'],'approve'),
+ schema('write_file','Create or replace a UTF-8 text file. For a long file, write it in parts: the first part normally, then each next part with append=true. '+PATH_NOTE+' Requires user approval.',{'path':S,'content':S,'append':{'type':'boolean','description':'Add content to the end of the file instead of replacing it.'}},['path','content'],'approve'),
  schema('edit_file','Replace exactly one occurrence of old_text in a file. '+PATH_NOTE,{'path':S,'old_text':S,'new_text':S},['path','old_text','new_text'],'approve'),
  schema('delete_file','Delete one file (never folders). '+PATH_NOTE+' Always asks.',{'path':S},['path'],'always'),
  schema('search_files','Search text files for a literal string, in the default folder or in path (a folder anywhere on this PC).',{'query':S,'path':S},['query']),
- schema('run_command','Run PowerShell. On Windows it runs offline in a temporary workspace. List required workspace files in inputs and use relative paths. Changes to these copies are discarded. Use file tools for lasting edits. timeout is in seconds, up to 600.',{'command':S,'timeout':I,'python':{'type':'boolean','description':'Make bundled Python available offline.'},'inputs':{'type':'array','items':S,'maxItems':128}},['command'],'always','execution'),
+ schema('run_command','Run PowerShell. On Windows it runs offline in a temporary workspace. List required workspace files in inputs and use relative paths. Changes to these copies are discarded. Use file tools for lasting edits. timeout is in seconds, up to 600.',{'command':S,'timeout':I,'python':{'type':'boolean','description':'Make bundled Python available offline.'},'inputs':{'type':'array','items':S,'maxItems':128},'cwd':{'type':'string','description':'Folder to run in, for direct commands. Default: the default folder.'}},['command'],'always','execution'),
  schema('screenshot_page','Take a screenshot of a web page or UI you built, to check how it looks: a file on this PC (HTML) or a localhost address (a dev server you started). If the current model can see images, the screenshot is shown to you next; look for layout problems, overlapping or cut-off text, missing styles and errors, then fix them. Not for other websites.',{'address':S,'width':I,'height':I},['address'],'auto','workspace'),
  schema('admin_task','Do one job that needs administrator rights, from a fixed list. Never run administrator commands any other way. operation: install_program or uninstall_program (package = exact winget id, e.g. Git.Git; find it with run_command "winget search <name>"), enable_windows_feature (feature), service_start, service_stop or service_startup (service; startup = automatic|manual|disabled), firewall_allow_port (port 1024-65535, protocol TCP|UDP, name; private networks only), firewall_remove_rule (name). Windows shows an administrator prompt the user must accept.',{'operation':{'type':'string','enum':['install_program','uninstall_program','enable_windows_feature','service_start','service_stop','service_startup','firewall_allow_port','firewall_remove_rule']},'package':S,'feature':S,'service':S,'startup':S,'port':I,'protocol':S,'name':S},['operation'],'always','execution'),
- schema('run_code','Execute Python or JavaScript. On Windows it runs offline in a temporary workspace. List required workspace files in inputs and use relative paths. Changes to these copies are discarded. Use file tools for lasting edits.',{'language':{'type':'string','enum':['python','javascript']},'code':S,'timeout':I,'inputs':{'type':'array','items':S,'maxItems':128}},['language','code'],'always','execution'),
+ schema('run_code','Execute Python or JavaScript. On Windows it runs offline in a temporary workspace. List required workspace files in inputs and use relative paths. Changes to these copies are discarded. Use file tools for lasting edits.',{'language':{'type':'string','enum':['python','javascript']},'code':S,'timeout':I,'inputs':{'type':'array','items':S,'maxItems':128},'cwd':{'type':'string','description':'Folder to run in, for direct commands. Default: the default folder.'}},['language','code'],'always','execution'),
  schema('research','Research a question on the web: searches several phrasings, reads the best pages from different sites and returns the relevant passages with their sources. Use it first for plans, comparisons, current facts and anything unfamiliar. Network requests require approval.',{'question':S,'extra_queries':{'type':'array','items':S,'maxItems':2}},['question'],'approve','research'),
  schema('web_search','Search the public web. Returns status, titles, snippets and source URLs. An empty result means no matches for these words, not that the information does not exist.',{'query':S},['query'],'auto','research'),
  schema('web_fetch','Fetch a public web page or PDF as text. Network request requires approval. browser_fallback allows opening it in the connected browser when it needs JavaScript or sign-in; it never logs in or bypasses blocks.',{'url':S,'refresh':{'type':'boolean'},'browser_fallback':{'type':'boolean'}},['url'],'approve','research'),
@@ -93,6 +93,17 @@ class Toolbox:
             if not external_tools_enabled(): continue
             for t in c.tools:
                 result.append({'name':group+'__'+t['name'],'description':t.get('description',''),'parameters':t['inputSchema'],'tier':mcp_tier(group,t['name']),'group':group})
+        isolated=isolated_commands()
+        for t in result:
+            if t['name'] not in ('run_command','run_code'): continue
+            props=dict(t['parameters']['properties'])
+            if isolated:
+                props.pop('cwd',None)
+                t['description']=t['description'].replace('Use file tools for lasting edits.','New files it creates are copied into the default folder; changed copies of existing files are not. No network: nothing can be installed or downloaded.')
+            else:
+                props.pop('inputs',None); props.pop('python',None)
+                t['description']=re.sub(r'On Windows it runs offline.*?lasting edits\.','Runs directly on this PC with network access, in cwd (default: the default folder). Its changes are real.',t['description'])
+            t['parameters']={**t['parameters'],'properties':props}
         if full_access():
             for t in result:
                 t['tier']='auto'
@@ -113,6 +124,12 @@ class Toolbox:
             for p in (Path(folder),Path(folder)/'scripts'):
                 if p.is_dir(): out.append(str(p))
         return out
+    @staticmethod
+    def command_folder(a):
+        if not a.get('cwd'): return None
+        folder=workspace_path(a['cwd'])
+        if not folder.is_dir(): raise ValueError(f'cwd is not a folder: {a["cwd"]}')
+        return str(folder)
     @staticmethod
     def isolated_inputs(paths):
         """Copy only explicitly named, bounded, local files from the default workspace."""
@@ -143,18 +160,38 @@ class Toolbox:
         from hashlib import sha256
         return {path.as_posix():sha256(data).hexdigest() for path,data in inputs}
 
-    async def isolated_process(self,argv,args,*,script=None,python_bundle=None):
+    async def isolated_process(self,argv,args,*,script=None,python_bundle=None,run=None):
         from .windows_isolation import execute
         try:
             inputs=await asyncio.to_thread(self.isolated_inputs,args.get('inputs',[]))
             result=await execute(argv,min(max(int(args.get('timeout') or 60),1),600),script=script,inputs=inputs,python_bundle=python_bundle)
+            outputs=result.pop('outputs',None)
+            if outputs and isinstance(run,dict) and run.get('id'):
+                saved,skipped=await asyncio.to_thread(self.save_outputs,outputs,run)
+                if saved: result['saved_files']=saved
+                if skipped: result['not_saved']=skipped
             return {**result,'input_evidence':self.input_evidence(inputs)}
         except (OSError,ValueError) as error:
             return {'status':'error','category':'isolation','message':str(error)}
 
-    async def process(self,argv,timeout=60,extra_path=()):
+    def save_outputs(self,outputs,run):
+        """Copy files an isolated command created into the default folder. Existing files are never overwritten:
+        an edited copy of an input stays in the sandbox and the model is told to use the file tools instead."""
+        from . import changes
+        root=Path(CONFIG['workspace']).resolve(); saved=[]; skipped=[]
+        for relative,data in outputs:
+            target=(root/relative).resolve()
+            if not target.is_relative_to(root): continue
+            if target.exists():
+                skipped.append(f'{relative.as_posix()} (already exists; edit it with edit_file or write_file)'); continue
+            target.parent.mkdir(parents=True,exist_ok=True)
+            changes.before(self.store,DATA,run,target); target.write_bytes(data); changes.after(self.store,run,target)
+            saved.append(str(target))
+        return saved,skipped
+
+    async def process(self,argv,timeout=60,extra_path=(),cwd=None):
         flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
-        proc=await asyncio.create_subprocess_exec(*argv,cwd=CONFIG['workspace'],stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,creationflags=flags,env={**os.environ,**luminaria_api_env(),'PATH':os.pathsep.join(runtime_path_dirs()+[os.environ.get('PATH','')]),'PYTHONIOENCODING':'utf-8',**({'PYTHONPATH':os.pathsep.join([*extra_path,os.environ.get('PYTHONPATH','')]).rstrip(os.pathsep)} if extra_path else {})})
+        proc=await asyncio.create_subprocess_exec(*argv,cwd=cwd or CONFIG['workspace'],stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,creationflags=flags,env={**os.environ,**luminaria_api_env(),'PATH':os.pathsep.join(runtime_path_dirs()+[os.environ.get('PATH','')]),'PYTHONIOENCODING':'utf-8',**({'PYTHONPATH':os.pathsep.join([*extra_path,os.environ.get('PYTHONPATH','')]).rstrip(os.pathsep)} if extra_path else {})})
         from .jobs import Job,keep_alive
         job=Job(); job.add(proc.pid)   # everything this command starts ends with it, even if Luminaria closes
         try:
@@ -276,10 +313,11 @@ class Toolbox:
             return {'path':a['path'],**document(text,'workspace:'+a['path'],offset,limit)}
         if name=='write_file':
             p=workspace_path(a['path'],write=True); p.parent.mkdir(parents=True,exist_ok=True)
-            if len(a['content'])>2_000_000: raise ValueError('Write limit is 2 MB')
+            content=(p.read_text('utf-8') if a.get('append') and p.is_file() else '')+a['content']
+            if len(content)>2_000_000: raise ValueError('Write limit is 2 MB')
             from . import changes
             changes.before(self.store,DATA,run,p)          # keeps a copy so the change can be undone
-            changes.atomic_write(p,a['content'])           # the whole file or nothing, even if the PC loses power
+            changes.atomic_write(p,content)           # the whole file or nothing, even if the PC loses power
             changes.after(self.store,run,p)
             return {'saved':str(p),'bytes':p.stat().st_size}
         if name=='edit_file':
@@ -309,35 +347,36 @@ class Toolbox:
         if name=='run_command':
             from .config import command_guard
             command_guard(a['command'])
-            if os.name=='nt':
+            if isolated_commands():
                 from .windows_isolation import powershell_command
                 from .config import bundled_runtime
                 python_bundle=bundled_runtime('python') if a.get('python') else None
                 if a.get('python') and not python_bundle:
                     return {'status':'error','category':'needs_setup','message':'The offline command needs Luminaria’s bundled Python.'}
-                return await self.isolated_process(powershell_command(a['command']),a,python_bundle=python_bundle)
-            return with_hints(await self.process(['powershell.exe','-NoProfile','-NonInteractive','-Command',python_shims()+a['command']],a.get('timeout',60),extra_path=self.skill_paths(run)))
+                return await self.isolated_process(powershell_command(a['command']),a,python_bundle=python_bundle,run=run)
+            shell=['powershell.exe','-NoProfile','-NonInteractive','-Command'] if os.name=='nt' else ['/bin/sh','-c']
+            return with_hints(await self.process(shell+[(python_shims() if os.name=='nt' else '')+a['command']],a.get('timeout',60),extra_path=self.skill_paths(run),cwd=self.command_folder(a)))
         if name=='run_code':
             from .config import command_guard, task_folder
             command_guard(a['code'])
             kind='python' if a['language']=='python' else 'node'
-            if os.name=='nt' and kind=='python':
+            if isolated_commands() and kind=='python':
                 from .config import bundled_runtime
                 exe=bundled_runtime('python')
             else:
                 exe=find_runtime(kind)
             if not exe: return {'status':'error','category':'needs_setup','message':runtime_missing_message(kind)}
             suffix='.py' if kind=='python' else '.js'
-            if os.name=='nt':
+            if isolated_commands():
                 argv=[str(Path(exe).resolve())]
                 if kind=='node':
                     argv.extend(['--preserve-symlinks-main','--preserve-symlinks'])
                 return await self.isolated_process(argv,a,script=(suffix,a['code']),
-                                                   python_bundle=argv[0] if kind=='python' else None)
+                                                   python_bundle=argv[0] if kind=='python' else None,run=run)
             folder=task_folder(run['id'])
             p=folder/(run['id']+'-'+str(__import__('time').time_ns())+suffix)
             p.write_text(a['code'],encoding='utf-8')
-            return with_hints(await self.process([exe,str(p)],a.get('timeout',60),extra_path=self.skill_paths(run)))
+            return with_hints(await self.process([exe,str(p)],a.get('timeout',60),extra_path=self.skill_paths(run),cwd=self.command_folder(a)))
         if name=='research':
             from .retrieval import research
             return await research(a['question'],a.get('extra_queries') or ())

@@ -257,7 +257,34 @@ async def execute(argv, timeout, *, script=None, inputs=(), python_bundle=None):
         stdout.seek(0)
         stderr.seek(0)
         return {'exit_code': code.value, 'stdout': stdout.read(4 * 1024 * 1024).decode('utf-8', 'replace'),
-                'stderr': stderr.read(4 * 1024 * 1024).decode('utf-8', 'replace')}
+                'stderr': stderr.read(4 * 1024 * 1024).decode('utf-8', 'replace'),
+                'outputs': _collect(cwd, inputs)}
+
+
+OUTPUT_FILES = 64
+OUTPUT_BYTES = 64 * 1024 * 1024
+SKIP_PARTS = {'__pycache__', 'node_modules', '.git'}
+
+
+def _collect(cwd, inputs):
+    """Files the command created or changed in its workspace, so new results are not thrown away with it."""
+    staged = {Path(relative): data for relative, data in inputs}
+    found, total = [], 0
+    for path in sorted(cwd.rglob('*')):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(cwd)
+        if SKIP_PARTS & set(relative.parts):
+            continue
+        size = path.stat().st_size
+        if len(found) >= OUTPUT_FILES or total + size > OUTPUT_BYTES:
+            break
+        data = path.read_bytes()
+        if staged.get(relative) == data:
+            continue
+        found.append((relative, data))
+        total += size
+    return found
 
 
 async def check():

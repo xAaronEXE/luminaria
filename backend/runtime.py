@@ -96,6 +96,11 @@ def swap_model_ids():
     try: return set(json.loads((DATA/'llama-swap.yaml').read_text('utf-8')).get('models',{}))
     except (OSError,ValueError): return set()
 
+def reasoning_budget(context):
+    """Thinking may use at most half of a reply, so a thinking model always has room left to answer or call a tool."""
+    from .config import output_budget
+    return max(1024,output_budget(context)//2)
+
 def start_swap():
     global swap_process
     if listening(8098): return {'started':False,'message':'Model manager is already listening on 8098'}
@@ -121,7 +126,7 @@ def start_swap():
         threads,cache_ram=host_settings()
         # Batch sizes are llama.cpp's defaults (fast prompt reading); -fit sizes GPU layers around them.
         # --cache-ram keeps recent prompts' KV cache in system memory, so returning to a chat does not re-read it.
-        args=[exe,'-m',entry['model_file'],'--host','127.0.0.1','--port','8097','-c',str(entry['context']),'-np','1','-fa','on','-ctk','q8_0','-ctv','q8_0','-fit','on','-fitt','512','-b','2048','-ub','512','-t',str(threads),'--cache-ram',str(cache_ram),'--cache-reuse','256','--jinja','--agent','--api-key',CONFIG['model_api_key'],'--reasoning-format','deepseek','--reasoning-budget','4096','--metrics','--alias',entry['id']]
+        args=[exe,'-m',entry['model_file'],'--host','127.0.0.1','--port','8097','-c',str(entry['context']),'-np','1','-fa','on','-ctk','q8_0','-ctv','q8_0','-fit','on','-fitt','512','-b','2048','-ub','512','-t',str(threads),'--cache-ram',str(cache_ram),'--cache-reuse','256','--jinja','--agent','--api-key',CONFIG['model_api_key'],'--reasoning-format','deepseek','--reasoning-budget',str(reasoning_budget(entry['context'])),'--metrics','--alias',entry['id']]
         launch=entry.get('launch') or {}
         if launch.get('ubatch'):
             args[args.index('-ub')+1]=str(launch['ubatch']);args[args.index('-b')+1]=str(max(2048,launch['ubatch']))
